@@ -8,6 +8,7 @@ using JLD2
 using HDF5
 using Distributed
 using Printf
+using Random: Random
 #using LaTeXStrings
 #using Plots
 
@@ -57,6 +58,12 @@ Base.@kwdef mutable struct InversionInstructions
     degen_gap::Float64 = 1e-2
     degen_score::Float64 = 1e-6
     rankcap::Int = 100
+    # the gates the circuit is made of (see GateInfo): a folder is only run with its own gates.
+    # Files written before this field existed read as :legacy, and the gates are then told by the circuit saved.
+    gates::Symbol = :unitary
+    # gates that need it (gaussian): every n_rewrap iterations, if some parameters drifted to where they are
+    # badly conditioned, rewrap them and start L-BFGS again (0 = never)
+    n_rewrap::Int = 1000
 end
 
 # copy for a mutable struct (field-by-field)
@@ -72,6 +79,7 @@ upgrade(x) = x
 function upgrade(x::JLD2.ReconstructedMutable{:InversionInstructions})
     kw = Dict{Symbol,Any}(k => getproperty(x, k) for k in propertynames(x)
                           if hasfield(InversionInstructions, k))
+    haskey(kw, :gates) || (kw[:gates] = :legacy)          # see saved_gates
     return InversionInstructions(; kw...)
 end
 
@@ -163,10 +171,11 @@ function H_xxz(sites; Jxy=1.0, Jz=2.5, hs=0.0, hz=0.0)
 end
 
 
-function XXZ(N::Int)
+"Ground state of the XXZ chain of N sites (Jz = 2.5, staggered field 0.05), by DMRG from the Néel state `neel` (odd, even sites)."
+function XXZ(N::Int; neel = ("Up", "Dn"))
     sites = siteinds("S=1/2", N; conserve_qns=true)
     H = H_xxz(sites; Jxy=1.0, Jz=2.5, hs=0.05)
-    psi0 = MPS(sites, [isodd(n) ? "Up" : "Dn" for n=1:N])
+    psi0 = MPS(sites, [isodd(n) ? neel[1] : neel[2] for n=1:N])
 
     E0, psi = dmrg(H, psi0; nsweeps=20, maxdim=[20,60,100,200,200],
                cutoff=1e-12, noise=[1e-6,1e-8,1e-10,0.0])
@@ -334,265 +343,365 @@ function log_depth_event(pathname, N; tau, event, maxrank, atol, niter = "", err
 end
 
 
-"""
-    invert_maxrank(ψ, tau, pathname; resuming = false, err_reltol = nothing, sequential = true)
+### THE GATES
 
-Optimise the depth-`tau` circuit saved in `pathname`. Stops on `maxiter`, `gradtol`
-or the windowed value criterion (`err_reltol`, from the instructions unless given
-here). With `sequential = true` (depth-by-depth runs) it writes the instructions of depth
+"""
+    GateInfo
+
+The kind of 2-qubit gates a circuit is made of: how they are parametrised, optimised and started. The circuit is
+a vector `x` with one entry per gate (its parameters: a matrix, angles, ...), in the order of `apply_brickwork`.
+
+- `name`         stored in the instructions (field `gates`): a folder is only run with the gates it was started with
+- `key`          the field of the saved files holding `x` (they also hold the matrices as `arrU`)
+- `toMatrices`   x -> the gate matrices, for `apply_brickwork` (differentiable)
+- `project`      (x, gradient from Zygote) -> its projection on the tangent space at x, the gradient L-BFGS uses
+- `retract`, `inner`, `transport!`, `isometrictransport`   the geometry of the parameters, for OptimKit
+- `rewrap`       x -> the same circuit with better conditioned parameters, `identity` if there is nothing to do.
+                 Every `n_rewrap` iterations (instructions), if it changes x, L-BFGS starts again from the rewrapped x
+- `identity_gate` the parameters of the identity gate, the point the near-identity gates are drawn around
+- `random_gate`  rng -> the parameters of a random gate
+- `parallel_noise` the size of the gates (around the identity) the parallel starts are padded with: 0 = exact identities
+- `warm_start`   the depth-1 layer: `warm_start(ψ::MPS)` and `warm_start(ψ::iMPS, states)`
+
+Random moves of a gate (`perturb_gate`, `near_identity`) are `retract` along a random direction, a Gaussian
+matrix projected on the tangent space (`random_tangent`).
+
+`UnitaryGates` (here) and `GaussianGates` (GFidelity/gaussian_lib.jl).
+"""
+Base.@kwdef struct GateInfo
+    name::Symbol
+    key::Symbol
+    toMatrices::Function
+    project::Function
+    retract::Function
+    inner::Function
+    transport!::Function
+    isometrictransport::Bool
+    rewrap::Function
+    identity_gate::Any
+    random_gate::Function
+    parallel_noise::Float64
+    warm_start::Function
+end
+
+Base.show(io::IO, G::GateInfo) = print(io, "GateInfo(:", G.name, ")")
+
+"A random direction at the gate `x`: a Gaussian matrix of its shape, projected on the tangent space."
+random_tangent(G::GateInfo, x, rng = Random.default_rng()) = G.project([x], [randn(rng, eltype(x), size(x))])[1]
+
+"The gate `x` moved by ~`σ` in a random direction."
+perturb_gate(G::GateInfo, x, σ, rng = Random.default_rng()) =
+    G.retract([x], [random_tangent(G, x, rng)], Float64(σ))[1][1]
+
+"A gate ~`σ` from the identity."
+near_identity(G::GateInfo, σ = 0.01, rng = Random.default_rng()) = perturb_gate(G, G.identity_gate, σ, rng)
+
+"The gate the parallel starts are padded with: the identity, moved by `parallel_noise` if that is not 0."
+pad_gate(G::GateInfo) = G.parallel_noise == 0 ? copy(G.identity_gate) : near_identity(G, G.parallel_noise)
+
+"Does `G.rewrap` change some gate of `x` (by more than 1e-6 relative)?"
+rewrap_changes(G::GateInfo, x) = any(norm(b - a) > 1e-6 * (1 + norm(a)) for (a, b) in zip(x, G.rewrap(x)))
+
+"Haar-random unitary, as `random_unitary` but with the random numbers of `rng`."
+function random_unitary(rng::Random.AbstractRNG, N::Int)
+    x = (randn(rng, N, N) + randn(rng, N, N) * im) / sqrt(2)
+    f = qr(x)
+    diagR = sign.(real(diag(f.R)))
+    diagR[diagR .== 0] .= 1
+    return f.Q * diagm(diagR)
+end
+
+"General 2-qubit unitaries, optimised on the unitary manifold (optFunctions.jl)."
+const UnitaryGates = GateInfo(
+    name = :unitary, key = :arrU,
+    toMatrices = identity,
+    project = project,
+    retract = retract, inner = inner, transport! = transport!, isometrictransport = true,
+    rewrap = identity,
+    identity_gate = Matrix{ComplexF64}(I, 4, 4),
+    random_gate = rng -> Matrix{ComplexF64}(random_unitary(rng, 4)),
+    parallel_noise = 0.0,                                 # exact identities: see prepare_parallel
+    warm_start = (args...) -> warm_start_layer(args...))
+
+"The gates by name (`gates` in the instructions, in the tasks of the parallel runs)."
+const GATES = Dict{Symbol,GateInfo}()
+register_gates!(G::GateInfo) = (GATES[G.name] = G)
+register_gates!(UnitaryGates)
+
+gateinfo(name::Symbol) = haskey(GATES, name) ? GATES[name] :
+    error("no gates called :$name are loaded (:gaussian gates come with GFidelity/gaussian_lib.jl)")
+"The gates of a task of the parallel runs: its field `gates`, :unitary if it has none."
+task_gates(t) = gateinfo(get(t, :gates, :unitary))
+
+"The fields of a saved file that hold the circuit `x` of gates `G`."
+circuit_fields(G::GateInfo, x) = G.key === :arrU ? (arrU = x,) : NamedTuple{(G.key, :arrU)}((x, G.toMatrices(x)))
+
+"The fields of a saved result that hold its circuit (whatever its gates)."
+circuit_part(r) = r[Tuple(k for k in (:thetas, :arrU) if haskey(r, k))]
+
+"""
+The gates of a saved depth, from its instructions; for files written before the instructions recorded them
+(`gates = :legacy`), from the parameters in the result (`thetas` only in the gaussian ones).
+"""
+saved_gates(instr, result) = instr.gates !== :legacy ? instr.gates : haskey(result, :thetas) ? :gaussian : :unitary
+
+function check_gates(G::GateInfo, instr, result, what)
+    g = saved_gates(instr, result)
+    g === G.name || error("$what holds a circuit of :$g gates, it cannot be run with :$(G.name) gates " *
+                          "(pass $(g === :gaussian ? "GaussianGates" : "UnitaryGates"))")
+    return g
+end
+
+"A depth that was never run, starting from the circuit `x`."
+fresh_depth(G::GateInfo, N, tau, x) = merge((N = N, tau = tau), circuit_fields(G, x),
+    (gradnorm = Inf, numfg = 0, normgradhistory = Matrix{Float64}(undef, 0, 2), time = 0.0, converged = false, finished = false))
+
+
+### THE TARGET STATE
+#
+# What invert_maxrank needs to know about the target, here for a finite MPS; the methods for an
+# infinite one are in iinversion_lib.jl.
+
+"N in the file names: the number of sites (0 for an infinite MPS)."
+file_N(ψ::MPS) = length(ψ)
+default_maxrank(ψ::MPS) = maxlinkdim(ψ)
+ngates(ψ::MPS, tau::Int) = n_unitaries(length(ψ), tau)
+"Gates of layer `t`."
+layer_gates(ψ::MPS, t::Int) = n_unitaries_layer(length(ψ), t)
+run_label(ψ::MPS, tau) = "N=$(length(ψ)) tau=$tau"
+
+"The state the circuit acts on: |0...0> for a finite chain."
+function start_state(ψ::MPS, pathname)
+    z = MPS(siteinds(ψ), ["0" for _ in 1:length(ψ)])
+    orthogonalize!(z, 1)
+    return z
+end
+
+"The cost -log|<ψ|U ϕ0>| + the norm lost in the truncations, for the gates `arrU`."
+function circuit_cost(ψ::MPS, ϕ0, arrU; trunc, maxranks)
+    ϕ, Snorms = apply_brickwork(arrU, ϕ0; trunc, maxranks)
+    return -log(abs(sproduct(ψ, ϕ))) - sum(log.(Snorms))
+end
+
+"(overlap term, norm lost in the truncations): their sum is the cost."
+function overlap_costs(ψ::MPS, ϕ0, arrU; trunc, maxranks)
+    ϕ, Snorms = apply_brickwork(arrU, ϕ0; trunc, maxranks)
+    return (-log(abs(sproduct(ψ, ϕ))), -sum(log.(Snorms)))
+end
+
+
+### INVERSION
+
+"""
+    invert_maxrank(G::GateInfo, ψ, tau, pathname; resuming = false, err_reltol = nothing, sequential = true)
+    invert_maxrank(ψ, tau, pathname; ...)                   # UnitaryGates
+
+Optimise the depth-`tau` circuit of gates `G` saved in `pathname`, for the target `ψ` (an MPS, or an infinite
+MPS with iinversion_lib.jl). Stops on `maxiter`, `gradtol` or the windowed value criterion (`err_reltol`, from the
+instructions unless given here). With `sequential = true` (depth-by-depth runs) it writes the instructions of depth
 `tau + 1` when done; parallel runs pass `sequential = false`, as every depth has its own.
+
+On the way: a checkpoint every `n_checkpoint` iterations, a snapshot every `n_snapshot`, the ranks of the gates
+whose cut splits a near-degenerate pair raised every `degen_check` (`RankRaise`), a `GradientFreeze` if the
+gradient stops changing, and for gates that need it (gaussian) the parameters rewrapped every `n_rewrap`.
 """
-function invert_maxrank(ψ::MPS, tau::Int, pathname::String; resuming = false, err_reltol = nothing,
+function invert_maxrank(G::GateInfo, ψ, tau::Int, pathname::String; resuming = false, err_reltol = nothing,
                         sequential = true)
-
-    N = length(ψ)
-    instrpath = resuming ? pathname*"N$(N)_T$(tau)_checkpoint_instructions.jld2" : pathname*"N$(N)_T$(tau)_instructions.jld2"
-    instr = load_locked(instrpath)
+    N = file_N(ψ)
+    base = pathname * "N$(N)_T$(tau)"
+    plainpath, ckptpath = base * "_instructions.jld2", base * "_checkpoint_instructions.jld2"
+    instr = load_locked(resuming ? ckptpath : plainpath)
     err_reltol = something(err_reltol, instr.err_reltol)
-
-    sites = siteinds(ψ)
-    chimax = maxlinkdim(ψ)
+    isnothing(instr.maxrank) && (instr.maxrank = default_maxrank(ψ))
     maxrank = instr.maxrank
-    if isnothing(maxrank)
-        maxrank = chimax
-        instr.maxrank = maxrank
+    trunc = (maxrank = maxrank, atol = instr.atol)
+    ϕ0 = start_state(ψ, pathname)
+    nU = ngates(ψ, tau)
+    ranks = gate_ranks(instr, nU)            # the rank each gate is cut at (raised by the degeneracy check)
+    label = run_label(ψ, tau)
+
+    savefile = load_locked(base * ".jld2")
+    instr.gates = check_gates(G, instr, savefile, base * ".jld2")
+    x0 = get(savefile, G.key, nothing)
+    isnothing(x0) && (x0 = [G.random_gate(Random.default_rng()) for _ in 1:nU])
+    length(x0) == nU || error("$(base).jld2 holds $(length(x0)) gates, a depth-$tau circuit has $nU")
+    prior_hist::Matrix{Float64} = savefile.normgradhistory
+    prior_time::Float64 = get(savefile, :time, 0.0)
+    n_prior = size(prior_hist, 1)            # iterations done before this call (snapshot numbering)
+
+    cost_function = x -> circuit_cost(ψ, ϕ0, G.toMatrices(x); trunc, maxranks = ranks)
+    fg = x -> begin
+        func, grad = withgradient(cost_function, x)
+        return func, G.project(x, grad[1])
     end
-    zeromps = MPS(sites, ["0" for _ in 1:N])
-    orthogonalize!(zeromps, 1)
+    overlaps(x) = overlap_costs(ψ, ϕ0, G.toMatrices(x); trunc, maxranks = ranks)
+    gnorm(x, g) = sqrt(G.inner(x, g, g))
 
-    trunc = (maxrank=maxrank, atol=instr.atol)
-    nU = n_unitaries(N, tau)
-    ranks = gate_ranks(instr, nU)
-    n_checkpoint = instr.n_checkpoint
-
-    savefile = load_locked(pathname*"N$(N)_T$(tau).jld2")
-    arrU0 = savefile.arrU
-    if isnothing(arrU0)
-        arrU0 = random_circuit(N, tau)
-    end
-    arrU0 = Vector{Matrix{ComplexF64}}(arrU0)
-
-    overlap_only = (Snorms, ϕ) -> -log(abs(sproduct(ψ, ϕ))) - sum(log.(Snorms))
-
-    cost_function = arrU -> begin
-        ϕ, Snorms = apply_brickwork(arrU, zeromps; trunc=trunc, maxranks=ranks)
-        return overlap_only(Snorms, ϕ)
-    end
-
-    arrUmin = arrU0
-    fmin = NaN
-    gradmin = nothing
-    total_nghist::Matrix{Float64} = savefile.normgradhistory
-    total_time_prior::Float64 = get(savefile, :time, 0.0)
-    n_prior = size(total_nghist, 1)          # iterations done before this call (snapshot numbering)
-
-    m = instr.m
-    maxiter = instr.maxiter
-    gradtol = instr.gradtol
-
-    fg = arrU -> begin
-        func, grad = withgradient(cost_function, arrU)
-        grad = project(arrU, grad[1])
-        return func, grad
-    end
-
-    # === value-based (windowed) convergence settings =======================
-    n_conv        = 1000       # check the infidelity every n_conv iterations
-    # err_reltol (instructions, or kwarg override): stop when the relative decrease over the window < this
-    err_floor_atol = 1e-13     # also stop if the absolute change is below the arithmetic floor
-    converged_by_value = Ref(false)
-    last_ckpt_err      = Ref(NaN)
-    # =======================================================================
-
-    normgradvec = Float64[]
-    degen_warned = Set{Int}()
-
-    # degeneracy check at the start of a new depth (not on a resume): the circuit inherited from the
-    # previous depth may already cut through near-degenerate pairs, where the cost has kinks that can stop
-    # L-BFGS before the periodic check (every degen_check iterations) ever runs. Raise those ranks now.
-    if instr.degen_check > 0 && !resuming
-        raises0 = find_rank_raises(arrU0, zeromps, trunc, ranks; score = instr.degen_score,
-                                   gap = instr.degen_gap, rankcap = instr.rankcap, warned = degen_warned)
-        if !isempty(raises0)
-            gates0 = sort!(collect(keys(raises0)))
-            old0 = ranks[gates0]
-            for i in gates0; ranks[i] = raises0[i]; end         # in place: the cost closures see the new ranks
-            instr.gate_maxranks = copy(ranks)
-            plainpath0 = pathname*"N$(N)_T$(tau)_instructions.jld2"
-            plain0 = copy(load_locked(plainpath0)); plain0.gate_maxranks = copy(ranks)
-            save_locked(plainpath0, plain0)
-            note = "start of depth: gate ranks " * join(["$g:$o->$(ranks[g])" for (g, o) in zip(gates0, old0)], " ")
-            log_depth_event(pathname, N; tau = tau, event = "rank_raise", maxrank = maxrank, atol = instr.atol,
-                            niter = 0, err = NaN, gradnorm = NaN, note)
-            @info "N=$N tau=$tau: $note"
-        end
-    end
-    n_stall = 100
-    stall_atol = 1e-14
+    hist = Float64[]                         # cost and |g| of every iteration of this call
+    niter() = length(hist) ÷ 2
     t_start = Base.time()
-    function checkpoint_finalize!(x, f, g, numiter)
-        gnorm = sqrt(inner(x, g, g))
-        push!(normgradvec, f)
-        push!(normgradvec, gnorm)
+    elapsed() = prior_time + (Base.time() - t_start)
 
-        # --- windowed value-based convergence check --------------------------
-        # Tested on the cost f = sum(overlap_cost) = -ln F (+ norm loss), not on the infidelity
-        # err = -expm1(-f): for err ≪ 1 the two are the same (f ≈ err), but when err ≈ 1 (e.g. random
-        # MPS at shallow depth) a real decrease of f changes err by almost nothing relative to err, and
-        # a test on err would stop every depth at its first check.
-        # MUST run before the stall block so a value-converged run isn't flagged as stuck.
-        if err_reltol > 0 && numiter % n_conv == 0
-            val_now = f
-            if !isnan(last_ckpt_err[])
-                Δ = last_ckpt_err[] - val_now                       # > 0 means the cost decreased
-                if abs(Δ) < err_floor_atol                          # within the noise floor ⇒ converged
-                    converged_by_value[] = true
-                elseif Δ ≥ 0 && Δ / abs(val_now) < err_reltol       # decreasing, but slowly ⇒ converged
-                    converged_by_value[] = true
-                end
-                # Δ < 0 and above the floor ⇒ cost rose meaningfully ⇒ keep going
-            end
-            last_ckpt_err[] = val_now
+    # save x as the checkpoint the next resume starts from, with instructions `ck_instr`
+    function write_checkpoint(x, f, g, n, ck_instr)
+        overlap_cost = overlaps(x)
+        err = -expm1(-sum(overlap_cost))
+        ckpt = merge((N = N, tau = tau), circuit_fields(G, x),
+                     (gradmin = g, gradnorm = gnorm(x, g), normgradhistory = vcat(prior_hist, permutedims(reshape(copy(hist), 2, :))),
+                      cost = f, overlap_cost = overlap_cost, err = err, time = elapsed(), converged = false, finished = false))
+        save_locked(base * ".jld2", ckpt)
+        ck = copy(ck_instr)
+        ck.maxiter = max(ck_instr.maxiter - n, 1)
+        save_locked(ckptpath, ck)
+        return err
+    end
+
+    # --- rank raises: the gates whose cut splits a near-degenerate pair (see find_rank_raises) ---
+    degen_warned = Set{Int}()
+    function check_ranks(x)
+        instr.degen_check > 0 || return nothing
+        raises = find_rank_raises(G.toMatrices(x), ϕ0, trunc, ranks; score = instr.degen_score,
+                                  gap = instr.degen_gap, rankcap = instr.rankcap, warned = degen_warned)
+        isempty(raises) && return nothing
+        new_ranks = copy(ranks)
+        for (i, q) in raises; new_ranks[i] = q; end
+        # the plain instructions too, the next depth and a restart read those
+        plain = copy(load_locked(plainpath)); plain.gate_maxranks = new_ranks
+        save_locked(plainpath, plain)
+        return sort!(collect(keys(raises))), new_ranks
+    end
+
+    # save this point with the new ranks and leave: the caller (continue_inversion, run_depth) resumes from it
+    function raise_and_restart(x, f, g, n, (gates, new_ranks))
+        new_instr = copy(instr); new_instr.gate_maxranks = new_ranks
+        err = write_checkpoint(x, f, g, n, new_instr)
+        throw(RankRaise(N, tau, n, gates, ranks[gates], new_ranks[gates], err, gnorm(x, g)))
+    end
+
+    # at the start of a depth (not on a resume) the circuit inherited from the previous one may already cut
+    # through near-degenerate pairs, where the cost has kinks that can stop L-BFGS before the periodic check
+    # (every degen_check iterations) ever runs: raise those ranks now
+    if !resuming
+        raises0 = check_ranks(x0)
+        if !isnothing(raises0)
+            gates0, new_ranks0 = raises0
+            note = "start of depth: gate ranks " * join(["$i:$(ranks[i])->$(new_ranks0[i])" for i in gates0], " ")
+            ranks .= new_ranks0                       # in place: the cost closures see the new ranks
+            instr.gate_maxranks = copy(new_ranks0)
+            log_depth_event(pathname, N; tau, event = "rank_raise", maxrank, atol = instr.atol, niter = 0, err = NaN, gradnorm = NaN, note)
+            @info "$label: $note"
+        end
+    end
+
+    # === value-based (windowed) convergence: relative decrease of the cost over n_conv iterations ===
+    # Tested on the cost f = -ln F (+ norm loss), not on the infidelity err = -expm1(-f): for err ≪ 1 the two
+    # are the same, but when err ≈ 1 (e.g. random MPS at shallow depth) a real decrease of f changes err by
+    # almost nothing relative to err, and a test on err would stop every depth at its first check.
+    n_conv         = 1000
+    err_floor_atol = 1e-13                   # also stop if the absolute change is below the arithmetic floor
+    n_stall, stall_atol = 100, 1e-14
+    converged_by_value, last_val, rewrap_now = Ref(false), Ref(NaN), Ref(false)
+
+    function checkpoint_finalize!(x, f, g, _)
+        gn = gnorm(x, g)
+        push!(hist, f, gn)
+        n = niter()                          # OptimKit's counter starts again after a rewrap, this one does not
+
+        # before the stall block, so that a value-converged run is not flagged as stuck
+        if err_reltol > 0 && n % n_conv == 0
+            Δ = last_val[] - f               # > 0 if the cost decreased; NaN the first time: no test is true
+            (abs(Δ) < err_floor_atol || (Δ ≥ 0 && Δ / abs(f) < err_reltol)) && (converged_by_value[] = true)
+            last_val[] = f
         end
 
-        if numiter % n_stall == 0
-            niters_recorded = length(normgradvec) ÷ 2
-            if niters_recorded >= n_stall
-                recent_gnorms = @view normgradvec[end - 2*n_stall + 2 : 2 : end]
-                spread = maximum(recent_gnorms) - minimum(recent_gnorms)
-                # A frozen gradient is the EXPECTED converged state now, so a value-
-                # converged run must not be flagged as stuck.
-                converged_ok = (gnorm <= gradtol) || converged_by_value[]
-                if spread <= stall_atol && !converged_ok
-                    errorfile = (N=N, tau=tau, niter=numiter, gradnorm=gnorm, arrU=x, cost=f,
-                                spread=spread, n_stall=n_stall, stall_atol=stall_atol)
-                    save_locked(pathname*"N$(N)_T$(tau)_gradbreak.jld2", errorfile)
-                    throw(GradientFreeze(N, tau, numiter, gnorm, spread, n_stall, maxrank))
-                end
+        if n % n_stall == 0 && n >= n_stall
+            recent = @view hist[end-2n_stall+2:2:end]
+            spread = maximum(recent) - minimum(recent)
+            if spread <= stall_atol && !(gn <= instr.gradtol || converged_by_value[])
+                save_locked(base * "_gradbreak.jld2", merge((N = N, tau = tau, niter = n, gradnorm = gn), NamedTuple{(G.key,)}((x,)),
+                                                            (cost = f, spread = spread, n_stall = n_stall, stall_atol = stall_atol)))
+                throw(GradientFreeze(N, tau, n, gn, spread, n_stall, maxrank))
             end
         end
 
         # snapshot: the circuit at this iteration, in its own file (f is its cost)
-        itg = n_prior + numiter
+        itg = n_prior + n
         if instr.n_snapshot > 0 && itg % instr.n_snapshot == 0
-            save_locked(pathname*"N$(N)_T$(tau)_snap_it$(itg).jld2",
-                        (N=N, tau=tau, iter=itg, arrU=x, cost=f, err=-expm1(-f), gradnorm=gnorm,
-                         time=total_time_prior + (Base.time() - t_start)))
+            save_locked(base * "_snap_it$(itg).jld2", merge((N = N, tau = tau, iter = itg), circuit_fields(G, x),
+                                                           (cost = f, err = -expm1(-f), gradnorm = gn, time = elapsed())))
         end
 
-        if numiter % n_checkpoint == 0
-            err = write_checkpoint(x, f, g, numiter, instr)
-            @info "checkpoint: tau=$tau iter=$numiter gradnorm=$gnorm err=$err"
+        if n % instr.n_checkpoint == 0
+            err = write_checkpoint(x, f, g, n, instr)
+            @info "checkpoint: $label iter=$n gradnorm=$gn err=$err"
         end
 
-        # degeneracy check: raise the rank of the gates whose cut splits a near-degenerate
-        # pair, save this point with the new ranks and restart from it
-        if instr.degen_check > 0 && numiter > 0 && numiter % instr.degen_check == 0
-            raises = find_rank_raises(x, zeromps, trunc, ranks; score = instr.degen_score,
-                                      gap = instr.degen_gap, rankcap = instr.rankcap, warned = degen_warned)
-            if !isempty(raises)
-                gates = sort!(collect(keys(raises)))
-                new_ranks = copy(ranks)
-                for i in gates; new_ranks[i] = raises[i]; end
-                new_instr = copy(instr); new_instr.gate_maxranks = new_ranks
-                err = write_checkpoint(x, f, g, numiter, new_instr)
-                plainpath = pathname*"N$(N)_T$(tau)_instructions.jld2"
-                plain = copy(load_locked(plainpath)); plain.gate_maxranks = new_ranks
-                save_locked(plainpath, plain)
-                throw(RankRaise(N, tau, numiter, gates, ranks[gates], new_ranks[gates], err, gnorm))
-            end
+        # degeneracy check: raise the rank of the gates whose cut splits a near-degenerate pair,
+        # save this point with the new ranks and restart from it
+        if instr.degen_check > 0 && n > 0 && n % instr.degen_check == 0
+            raises = check_ranks(x)
+            isnothing(raises) || raise_and_restart(x, f, g, n, raises)
         end
+
+        G.rewrap !== identity && instr.n_rewrap > 0 && n % instr.n_rewrap == 0 && (rewrap_now[] = rewrap_changes(G, x))
         return x, f, g
     end
 
-    # save x as the checkpoint the next resume starts from, with instructions `ck_instr`
-    function write_checkpoint(x, f, g, numiter, ck_instr)
-        ϕ, Snorms = apply_brickwork(x, zeromps; trunc=trunc, maxranks=ranks)
-        overlap_cost = (-log(abs(sproduct(ψ, ϕ))), -sum(log.(Snorms)))
-        err          = -expm1(-sum(overlap_cost))
-        gnorm        = sqrt(inner(x, g, g))
-
-        n = length(normgradvec) ÷ 2
-        vc = copy(normgradvec)
-        ckpt_normgradhistory = permutedims(reshape(vc, 2, n))
-        cum_nghist = vcat(total_nghist, ckpt_normgradhistory)
-        cum_time   = total_time_prior + (Base.time() - t_start)
-
-        ckpt = (N=N, tau=tau, arrU=x, gradmin=g, gradnorm=gnorm, normgradhistory=cum_nghist,
-                cost=f, overlap_cost=overlap_cost, err=err, time=cum_time,
-                converged=false, finished=false)
-        save_locked(pathname*"N$(N)_T$(tau).jld2", ckpt)
-
-        ckpt_instr = copy(ck_instr)
-        ckpt_instr.maxiter = max(ck_instr.maxiter - numiter, 1)
-        save_locked(pathname*"N$(N)_T$(tau)_checkpoint_instructions.jld2", ckpt_instr)
-        return err
-    end
-
-    # Converged if the windowed infidelity criterion fired (gradtol kept as a
-    # harmless fallback that, in practice, essentially never triggers here).
-    hasconverged = (x, f, g, normg) -> (converged_by_value[] || normg < gradtol)
+    hasconverged = (x, f, g, normg) -> (converged_by_value[] || rewrap_now[] || normg < instr.gradtol)
 
     @show tau
 
-    algorithm = LBFGS(m; maxiter = maxiter, gradtol = gradtol, verbosity = 2)
-    elapsed = @elapsed arrUmin, fmin, gradmin, numfg, normgradhistory =
-        optimize(fg, arrUmin, algorithm;
-                retract = retract, transport! = transport!,
-                isometrictransport = true, inner = inner,
-                finalize! = checkpoint_finalize!,
-                hasconverged = hasconverged)
+    x, f, g = x0, NaN, nothing
+    numfg = 0
+    opt_hist = Matrix{Float64}(undef, 0, 2)  # OptimKit's history: the first row is the starting point
+    t_opt = @elapsed while true
+        rewrap_now[] = false
+        algorithm = LBFGS(instr.m; maxiter = max(instr.maxiter - niter(), 1), gradtol = instr.gradtol, verbosity = 2)
+        x, f, g, nfg, h = optimize(fg, x, algorithm;
+                                   retract = G.retract, transport! = G.transport!,
+                                   isometrictransport = G.isometrictransport, inner = G.inner,
+                                   finalize! = checkpoint_finalize!, hasconverged = hasconverged)
+        numfg += nfg
+        opt_hist = isempty(opt_hist) ? h : vcat(opt_hist, h[2:end, :])
+        # go on only if it was stopped for the rewrap
+        (rewrap_now[] && !converged_by_value[] && gnorm(x, g) > instr.gradtol && niter() < instr.maxiter) || break
+        x = G.rewrap(x)
+    end
 
-    cum_nghist = vcat(total_nghist, normgradhistory)
-    cum_time = total_time_prior + elapsed
+    final_gnorm = isempty(opt_hist) ? gnorm(x, g) : opt_hist[end, 2]
+    converged = converged_by_value[] || (final_gnorm <= instr.gradtol)   # value criterion counts
 
-    # --- final diagnostics (overlap term reported separately from penalty) ---
-    ϕf, Snormsf = apply_brickwork(arrUmin, zeromps; trunc=trunc, maxranks=ranks)
-    overlap_cost  = (-log(abs(sproduct(ψ, ϕf))), -sum(log.(Snormsf)))
-    err = -expm1(-sum(overlap_cost))
-    final_gnorm = isempty(normgradhistory) ? sqrt(inner(arrUmin, gradmin, gradmin)) : normgradhistory[end, 2]
-    converged = converged_by_value[] || (final_gnorm <= gradtol)   # value criterion counts
-
-    # L-BFGS stopped without converging (typically "linesearch made no progress" at a kink of the
-    # truncated cost, where a kept and a discarded singular value nearly cross): look for such cuts
-    # now instead of finishing the depth, and if there are any raise their ranks and restart from here,
-    # exactly as the periodic degeneracy check does. Each raise increases ranks (up to rankcap), so
-    # this cannot loop forever.
-    if !converged && instr.degen_check > 0
-        raises = find_rank_raises(arrUmin, zeromps, trunc, ranks; score = instr.degen_score,
-                                  gap = instr.degen_gap, rankcap = instr.rankcap, warned = degen_warned)
-        if !isempty(raises)
-            gates = sort!(collect(keys(raises)))
-            new_ranks = copy(ranks)
-            for i in gates; new_ranks[i] = raises[i]; end
-            new_instr = copy(instr); new_instr.gate_maxranks = new_ranks
-            niter_here = length(normgradvec) ÷ 2
-            errk = write_checkpoint(arrUmin, fmin, gradmin, niter_here, new_instr)
-            plainpath = pathname*"N$(N)_T$(tau)_instructions.jld2"
-            plain = copy(load_locked(plainpath)); plain.gate_maxranks = new_ranks
-            save_locked(plainpath, plain)
-            @info "N=$N tau=$tau: L-BFGS stopped unconverged (|g| = $final_gnorm); degenerate cuts found, raising ranks"
-            throw(RankRaise(N, tau, niter_here, gates, ranks[gates], new_ranks[gates], errk, final_gnorm))
+    # L-BFGS stopped without converging (typically "linesearch made no progress" at a kink of the truncated
+    # cost, where a kept and a discarded singular value nearly cross): look for such cuts now instead of
+    # finishing the depth, exactly as the periodic check does. Each raise increases ranks (up to rankcap),
+    # so this cannot loop forever.
+    if !converged
+        raises_end = check_ranks(x)
+        if !isnothing(raises_end)
+            @info "$label: L-BFGS stopped unconverged (|g| = $final_gnorm); degenerate cuts found, raising ranks"
+            raise_and_restart(x, f, g, niter(), raises_end)
         end
     end
+    x = G.rewrap(x)                          # the next depth starts from well conditioned parameters
+
+    overlap_cost = overlaps(x)
+    err = -expm1(-sum(overlap_cost))
     finished = true
     @show err, converged, finished
 
-    result_tau = (N=N, tau=tau, arrU=arrUmin, gradmin=gradmin,
-                  gradnorm=final_gnorm, numfg=numfg, normgradhistory=cum_nghist,
-                  cost=fmin, overlap_cost=overlap_cost, err=err,
-                  converged=converged, finished=finished, time=cum_time)
-    save_locked(pathname*"N$(N)_T$(tau).jld2", result_tau)
+    save_locked(base * ".jld2", merge((N = N, tau = tau), circuit_fields(G, x),
+        (gradmin = g, gradnorm = final_gnorm, numfg = numfg, normgradhistory = vcat(prior_hist, opt_hist),
+         cost = f, overlap_cost = overlap_cost, err = err, converged = converged, finished = finished, time = prior_time + t_opt)))
 
     if sequential
         new_instr = copy(instr)
-        plainpath = pathname*"N$(N)_T$(tau)_instructions.jld2"
         resuming && isfile(plainpath) && (new_instr.maxiter = load_locked(plainpath).maxiter)
-        save_locked(pathname*"N$(N)_T$(tau+1)_instructions.jld2", new_instr)
+        save_locked(pathname * "N$(N)_T$(tau+1)_instructions.jld2", new_instr)
     end
-
     return
 end
+
+invert_maxrank(ψ, tau::Int, pathname::String; kwargs...) = invert_maxrank(UnitaryGates, ψ, tau, pathname; kwargs...)
 
 
 """
@@ -612,54 +721,54 @@ function warm_start_layer(psi::MPS)
     return newU .* U_start
 end
 
-function prepare_start(psi::MPS, pathname::String; kwargs...)
-    # Prepare warm start
+"""
+    prepare_start(G::GateInfo, psi::MPS, pathname; kwargs...)
+    prepare_start(psi::MPS, pathname; kwargs...)            # UnitaryGates
+
+Write depth 1 of a sequential run: the warm start of gates `G` and instructions built from `kwargs`.
+"""
+function prepare_start(G::GateInfo, psi::MPS, pathname::String; kwargs...)
     N = length(psi)
-    U_start = warm_start_layer(psi)
-
-    instructions = InversionInstructions(; kwargs...)
-    save_locked(pathname*"N$(N)_T1_instructions.jld2", instructions)
-    
-
-    savefile = (N=N, tau=1, arrU=U_start, gradnorm=Inf, numfg=0, 
-                normgradhistory=Matrix{Float64}(undef, 0, 2), time=0.0,
-                converged=false, finished=false)
-    save_locked(pathname*"N$(N)_T1.jld2", savefile)
+    x = G.warm_start(psi)
+    save_locked(pathname*"N$(N)_T1_instructions.jld2", InversionInstructions(; gates = G.name, kwargs...))
+    save_locked(pathname*"N$(N)_T1.jld2", fresh_depth(G, N, 1, x))
 end
 
+prepare_start(psi::MPS, pathname::String; kwargs...) = prepare_start(UnitaryGates, psi, pathname; kwargs...)
+
 
 """
-    continue_inversion(psi, maxtau, pathname, invertFunction; adapt = nothing)
+    continue_inversion(G::GateInfo, ψ, maxtau, pathname; adapt = nothing)
+    continue_inversion(ψ, maxtau, pathname, invertFunction; adapt = nothing)     # UnitaryGates
 
-Run the next piece of work (start the next depth, or resume the current one).
-Every finished depth is appended to `N<N>_depths.csv`.
+Run the next piece of work (start the next depth, or resume the current one), for a finite or an infinite MPS.
+Every finished depth is appended to `N<N>_depths.csv`. Returns `:done` once depth `maxtau` is finished.
 
-`adapt = (step = 5, max = 40)` turns a `GradientFreeze` into a maxrank
-increase: the gradbreak point becomes a checkpoint, maxrank grows by `step`
-(for this depth and, through the copied instructions, all later ones) and
-the next call resumes from there. Past `max` the freeze is rethrown.
+A `RankRaise` is logged and the next call resumes from the point it saved. `adapt = (step = 5, max = 40)` turns a
+`GradientFreeze` into a maxrank increase: the gradbreak point becomes a checkpoint, maxrank grows by `step`
+(for this depth and, through the copied instructions, all later ones) and the next call resumes from there.
+Past `max` the freeze is rethrown.
 """
-function continue_inversion(psi::MPS, maxtau::Int, pathname::String, invertFunction::Function;
-                            adapt = nothing)
-    N = length(psi)
-    pattern = Regex("N$(N)_T(\\d+)\\.jld2")
+function continue_inversion(G::GateInfo, ψ, maxtau::Int, pathname::String; adapt = nothing,
+                            invert = (G, ψ, tau, path; kw...) -> invert_maxrank(G, ψ, tau, path; kw...))
+    N = file_N(ψ)
+    pattern = Regex("^N$(N)_T(\\d+)\\.jld2\$")
     taus = [parse(Int, m.captures[1]) for f in readdir(pathname)
             for m in [match(pattern, f)] if !isnothing(m)]
     isempty(taus) && error("No saved checkpoint files found in $pathname for N=$N")
     last_tau = maximum(taus)
 
     result = load_locked(pathname*"N$(N)_T$(last_tau).jld2")
+    ipath = pathname*"N$(N)_T$(last_tau)_instructions.jld2"
+    isfile(ipath) && check_gates(G, load_locked(ipath), result, pathname*"N$(N)_T$(last_tau).jld2")
 
     if get(result, :finished, true)  # default true for old files w/o the field
         if last_tau < maxtau
             tau = last_tau+1
             @info "Depth $last_tau finished (converged=$(get(result,:converged,true))). " *
                 "Adding a layer, continuing at depth $(tau)."
-            warmU = add_layer(result.arrU, N, last_tau)
-            savefile = (N=N, tau=tau, arrU=warmU, gradnorm=Inf, numfg=0,
-                        normgradhistory=Matrix{Float64}(undef, 0, 2), time=0.0,
-                        converged=false, finished=false)
-            save_locked(pathname*"N$(N)_T$(tau).jld2", savefile)
+            x = vcat(result[G.key], [near_identity(G) for _ in 1:layer_gates(ψ, tau)])
+            save_locked(pathname*"N$(N)_T$(tau).jld2", fresh_depth(G, N, tau, x))
             resuming = false
         else
             @info "Required maxtau already reached for this state"
@@ -672,7 +781,7 @@ function continue_inversion(psi::MPS, maxtau::Int, pathname::String, invertFunct
     end
 
     try
-        invertFunction(psi, tau, pathname; resuming = resuming)
+        invert(G, ψ, tau, pathname; resuming = resuming)
     catch e
         if e isa RankRaise
             log_rank_raise(pathname, e, load_locked(pathname*"N$(N)_T$(tau)_checkpoint_instructions.jld2"))
@@ -691,6 +800,10 @@ function continue_inversion(psi::MPS, maxtau::Int, pathname::String, invertFunct
                     note = "converged=$(get(done, :converged, "")) err_reltol=$(instr.err_reltol)")
     return :continue
 end
+
+continue_inversion(ψ, maxtau::Int, pathname::String, invertFunction::Function; adapt = nothing) =
+    continue_inversion(UnitaryGates, ψ, maxtau, pathname; adapt,
+                       invert = (G, ψ, tau, path; kw...) -> invertFunction(ψ, tau, path; kw...))
 
 
 """
@@ -736,9 +849,9 @@ function raise_maxrank_after_freeze!(pathname, e::GradientFreeze, adapt; logfile
     # gradnorm finite => continue_inversion takes the resume path. The history
     # between the last checkpoint and the freeze is lost; the time is too.
     save_locked(base * ".jld2",
-                (N = N, tau = tau, arrU = gb.arrU, gradnorm = gb.gradnorm,
+                merge((N = N, tau = tau), circuit_part(gb), (gradnorm = gb.gradnorm,
                  normgradhistory = prev.normgradhistory, cost = gb.cost, err = err,
-                 time = get(prev, :time, 0.0), converged = false, finished = false))
+                 time = get(prev, :time, 0.0), converged = false, finished = false)))
 
     log_depth_event(pathname, N; info..., event = "freeze", logfile, note = "maxrank $old -> $new")
     @warn "N=$N tau=$tau: gradient froze at maxrank=$old (iter $(e.niter)); resuming with maxrank=$new"
@@ -747,22 +860,25 @@ end
 
 
 """
-    restart_from_depth(psi, depth_start, depth_max, pathname, invertFunction; kwargs...)
+    restart_from_depth(G::GateInfo, psi, depth_start, depth_max, pathname; kwargs...)
+    restart_from_depth(psi, depth_start, depth_max, pathname, invertFunction; kwargs...)   # UnitaryGates
 
 Discard every saved depth ≥ `depth_start`, build a fresh instruction set for
 `depth_start` from the one used at `depth_start - 1` with `kwargs` overridden,
 and run up to `depth_max`.
 
-    restart_from_depth(psi, 7, 12, pathname, invert_maxrank; n_checkpoint=500)
+    restart_from_depth(UnitaryGates, psi, 7, 12, pathname; n_checkpoint=500)
 """
-function restart_from_depth(psi::MPS, depth_start::Int, depth_max::Int,
-                            pathname::String, invertFunction::Function; kwargs...)
-    N = length(psi)
+function restart_from_depth(G::GateInfo, psi, depth_start::Int, depth_max::Int, pathname::String;
+                            invert = (G, ψ, tau, path; kw...) -> invert_maxrank(G, ψ, tau, path; kw...), kwargs...)
+    N = file_N(psi)
     depth_start >= 2 || error("depth_start must be ≥ 2; use prepare_start for depth 1")
 
     prev = load_locked(pathname*"N$(N)_T$(depth_start-1).jld2")
     get(prev, :finished, true) ||
         error("depth $(depth_start-1) is not marked finished; finish or resume it first")
+    check_gates(G, load_locked(pathname*"N$(N)_T$(depth_start-1)_instructions.jld2"), prev,
+                pathname*"N$(N)_T$(depth_start-1).jld2")
 
     # 1. delete results, instructions, checkpoints and gradbreaks for tau ≥ depth_start
     pattern = Regex("^N$(N)_T(\\d+)(_instructions|_checkpoint_instructions|_gradbreak(_chi\\d+)?|_snap_it\\d+)?\\.jld2\$")
@@ -783,10 +899,14 @@ function restart_from_depth(psi::MPS, depth_start::Int, depth_max::Int,
     @info "restarting at depth $depth_start with $((; kwargs...))"
 
     # 3. run
-    while continue_inversion(psi, depth_max, pathname, invertFunction) != :done
+    while continue_inversion(G, psi, depth_max, pathname; invert) != :done
     end
     return
 end
+
+restart_from_depth(psi, depth_start::Int, depth_max::Int, pathname::String, invertFunction::Function; kwargs...) =
+    restart_from_depth(UnitaryGates, psi, depth_start, depth_max, pathname;
+                       invert = (G, ψ, tau, path; kw...) -> invertFunction(ψ, tau, path; kw...), kwargs...)
 
 """
     edit_ongoing_simulation!(pathname, N; kwargs...)
@@ -848,6 +968,7 @@ end
 #   h5       the state: read if the file exists, otherwise built from `make`
 #   make     nothing or (:corr, ξ)
 #   prepare  kwargs for InversionInstructions (maxrank, maxiter, err_reltol, ...)
+#   gates    optional, the name of the gates (see GateInfo): :unitary if not given
 # Per depth: N<N>_T<tau>.jld2 (+ _instructions, _checkpoint_instructions,
 # _gradbreak) and the log N<N>_T<tau>_log.csv. Per state: the warm start
 # N<N>_warmstart.jld2, shared by all its depths (also by ones added later).
@@ -872,42 +993,43 @@ function task_state(t)
 end
 
 """
-    prepare_parallel(psi, depths, pathname; kwargs...) -> depths added
+    prepare_parallel(G::GateInfo, psi, depths, pathname; kwargs...) -> depths added
+    prepare_parallel(psi, depths, pathname; kwargs...)                # UnitaryGates
 
 Write the starting point of every depth in `depths` that has no file yet: the
 warm start of the state (drawn once and kept in N<N>_warmstart.jld2) followed by
-tau-1 exact identity layers, with instructions built from `kwargs`. Existing
-depths are never touched, so calling it again only adds depths.
+tau-1 identity layers (`pad_gate`: exact identities for unitaries), with instructions
+built from `kwargs`. Existing depths are never touched, so calling it again only adds depths.
 """
-function prepare_parallel(psi::MPS, depths, pathname::String; kwargs...)
+function prepare_parallel(G::GateInfo, psi::MPS, depths, pathname::String; kwargs...)
     N = length(psi)
     todo = [tau for tau in depths if !isfile(pathname * "N$(N)_T$(tau).jld2")]
     isempty(todo) && return todo
     wpath = pathname * "N$(N)_warmstart.jld2"
-    isfile(wpath) || save_locked(wpath, warm_start_layer(psi))
-    warm = Vector{Matrix{ComplexF64}}(load_locked(wpath))
-    instr = InversionInstructions(; kwargs...)
+    isfile(wpath) || save_locked(wpath, G.warm_start(psi))
+    warm = load_locked(wpath)
+    instr = InversionInstructions(; gates = G.name, kwargs...)
     for tau in todo
-        nid  = n_unitaries(N, tau) - length(warm)
-        arrU = vcat(warm, [Matrix{ComplexF64}(I, 4, 4) for _ in 1:nid])
+        nid = n_unitaries(N, tau) - length(warm)
+        x   = append!(copy(warm), pad_gate(G) for _ in 1:nid)   # not vcat: an empty comprehension is a Vector{Any}
         save_locked(pathname * "N$(N)_T$(tau)_instructions.jld2", instr)
-        save_locked(pathname * "N$(N)_T$(tau).jld2",
-                    (N = N, tau = tau, arrU = arrU, gradnorm = Inf, numfg = 0,
-                     normgradhistory = Matrix{Float64}(undef, 0, 2), time = 0.0,
-                     converged = false, finished = false))
+        save_locked(pathname * "N$(N)_T$(tau).jld2", fresh_depth(G, N, tau, x))
     end
     return todo
 end
 
+prepare_parallel(psi::MPS, depths, pathname::String; kwargs...) = prepare_parallel(UnitaryGates, psi, depths, pathname; kwargs...)
+
 """
-    run_depth(psi, tau, pathname; adapt = nothing) -> Symbol
+    run_depth(G::GateInfo, psi, tau, pathname; adapt = nothing) -> Symbol
+    run_depth(psi, tau, pathname; adapt = nothing)                   # UnitaryGates
 
 Run one depth of a parallel inversion until it stops (maxiter, gradtol or
 err_reltol), resuming from its last checkpoint if it was interrupted. A depth
 that is already finished is left alone (`continue_parallel` reopens it). With
 `adapt = (step, max)` a GradientFreeze raises maxrank, as in continue_inversion.
 """
-function run_depth(psi::MPS, tau::Int, pathname::String; adapt = nothing)
+function run_depth(G::GateInfo, psi::MPS, tau::Int, pathname::String; adapt = nothing)
     N = length(psi)
     base = pathname * "N$(N)_T$(tau)"
     logfile = base * "_log.csv"
@@ -915,7 +1037,7 @@ function run_depth(psi::MPS, tau::Int, pathname::String; adapt = nothing)
         result = load_locked(base * ".jld2")
         get(result, :finished, false) && return :already_finished
         try
-            invert_maxrank(psi, tau, pathname; resuming = !isinf(result.gradnorm), sequential = false)
+            invert_maxrank(G, psi, tau, pathname; resuming = !isinf(result.gradnorm), sequential = false)
         catch e
             if e isa RankRaise
                 log_rank_raise(pathname, e, load_locked(base * "_checkpoint_instructions.jld2"); logfile)
@@ -935,11 +1057,13 @@ function run_depth(psi::MPS, tau::Int, pathname::String; adapt = nothing)
     end
 end
 
+run_depth(psi::MPS, tau::Int, pathname::String; adapt = nothing) = run_depth(UnitaryGates, psi, tau, pathname; adapt)
+
 "Run (task, tau) pairs on the workers, most expensive first; report and return the outcome of each."
 function run_depth_pairs(pairs; adapt = nothing)
     pairs = sort(collect(pairs); by = p -> p[1].N * p[2], rev = true)
     results = pmap(pairs; on_error = identity) do (t, tau)
-        s = @elapsed status = run_depth(task_state(t), tau, t.outdir; adapt)
+        s = @elapsed status = run_depth(task_gates(t), task_state(t), tau, t.outdir; adapt)
         (status, s)
     end
     for ((t, tau), r) in zip(pairs, results)
@@ -956,7 +1080,7 @@ Restart the parallel depths `targets` of task `t` from the latest circuit of dep
 (its final circuit, or its last checkpoint if it is still running). A shallower target t < s
 keeps the first n_unitaries(N, t) gates, i.e. the source with its last s - t layers removed
 (output side, so the brickwork parity is untouched); a deeper target gets s - t exact identity
-layers appended (as prepare_parallel pads), so it starts at the source's error. The per-gate
+layers appended (`pad_gate` of the task's gates, as prepare_parallel pads), so it starts at the source's error. The per-gate
 ranks of the source (gate_maxranks, from the instructions its circuit ran with) are carried
 over gate by gate, truncated or padded with the target's maxrank.
 
@@ -972,13 +1096,15 @@ continues). Run on the master, with no worker running these depths.
 """
 function refine_depths!(t, source::Int, targets)
     N, out = t.N, t.outdir
+    G = task_gates(t)
     sbase = out * "N$(N)_T$(source)"
     isfile(sbase * ".jld2") || error("$(t.label): source depth $source has no files")
     rs = load_locked(sbase * ".jld2")
-    arrUs = Vector{Matrix{ComplexF64}}(rs.arrU)
-    nUs = n_unitaries(N, source)
-    length(arrUs) == nUs || error("$(t.label): T$source circuit has $(length(arrUs)) gates, expected $nUs")
     splain = load_locked(sbase * "_instructions.jld2")
+    check_gates(G, splain, rs, sbase * ".jld2")
+    xs = rs[G.key]
+    nUs = n_unitaries(N, source)
+    length(xs) == nUs || error("$(t.label): T$source circuit has $(length(xs)) gates, expected $nUs")
     sinstr = (!get(rs, :finished, false) && isfile(sbase * "_checkpoint_instructions.jld2")) ?
              load_locked(sbase * "_checkpoint_instructions.jld2") : splain
     sranks = gate_ranks(sinstr, nUs)
@@ -999,20 +1125,20 @@ function refine_depths!(t, source::Int, targets)
         tau == source && continue
         base = out * "N$(N)_T$(tau)"
         nU = n_unitaries(N, tau)
-        arrU = tau < source ? arrUs[1:nU] : vcat(arrUs, [Matrix{ComplexF64}(I, 4, 4) for _ in 1:(nU - nUs)])
+        x = tau < source ? xs[1:nU] : append!(copy(xs), pad_gate(G) for _ in 1:(nU - nUs))
         plain = copy(isfile(base * "_instructions.jld2") ? load_locked(base * "_instructions.jld2") : splain)
         mr = something(plain.maxrank, sinstr.maxrank)
         plain.gate_maxranks = [i <= nUs ? sranks[i] : mr for i in 1:nU]
         # error of the new starting circuit, with the ranks it will run with
-        ϕ, Sn = apply_brickwork(arrU, z; trunc = (maxrank = mr, atol = plain.atol), maxranks = gate_ranks(plain, nU))
+        ϕ, Sn = apply_brickwork(G.toMatrices(x), z; trunc = (maxrank = mr, atol = plain.atol), maxranks = gate_ranks(plain, nU))
         err_new = -expm1(log(abs(sproduct(ψ, ϕ))) + sum(log.(Sn)))
         rold = isfile(base * ".jld2") ? load_locked(base * ".jld2") : nothing
         err_old = rold === nothing ? NaN : get(rold, :err, NaN)
         if rold !== nothing && isnan(err_old)        # a circuit that never ran (e.g. refined before): compute it
             iold = isfile(base * "_instructions.jld2") ? load_locked(base * "_instructions.jld2") : plain
-            ϕo, Sno = apply_brickwork(Vector{Matrix{ComplexF64}}(rold.arrU), z;
+            ϕo, Sno = apply_brickwork(G.toMatrices(rold[G.key]), z;
                                       trunc = (maxrank = something(iold.maxrank, mr), atol = iold.atol),
-                                      maxranks = gate_ranks(iold, length(rold.arrU)))
+                                      maxranks = gate_ranks(iold, length(rold[G.key])))
             err_old = -expm1(log(abs(sproduct(ψ, ϕo))) + sum(log.(Sno)))
         end
         its_old = rold === nothing ? 0 : size(rold.normgradhistory, 1)
@@ -1025,9 +1151,7 @@ function refine_depths!(t, source::Int, targets)
             end
         end
         save_locked(base * "_instructions.jld2", plain)
-        save_locked(base * ".jld2", (N = N, tau = tau, arrU = arrU, gradnorm = Inf, numfg = 0,
-                                     normgradhistory = Matrix{Float64}(undef, 0, 2), time = 0.0,
-                                     converged = false, finished = false))
+        save_locked(base * ".jld2", fresh_depth(G, N, tau, x))
         how = tau < source ? "removed the last $(source - tau) layer(s)" : "appended $(tau - source) identity layer(s)"
         note = "refined from T$source ($how): start err $(round(err_new; sigdigits = 4)), previous err $(round(err_old; sigdigits = 4))" *
                (isempty(olds) ? "" : "; old files in refine_backup/T$(tau)_$(stamp)/")
@@ -1106,7 +1230,7 @@ function run_parallel_tasks(tasks; adapt = nothing)
         exists(tau) = isfile(t.outdir * "N$(t.N)_T$(tau).jld2")
         if t.mode === :start || t.mode === :run
             if t.mode === :start
-                added = prepare_parallel(task_state(t), t.depths, t.outdir; t.settings...)
+                added = prepare_parallel(task_gates(t), task_state(t), t.depths, t.outdir; t.settings...)
                 isempty(added) || @info "$(t.label): prepared depths $(added)"
             end
             append!(todo, [(t, tau) for tau in t.depths if exists(tau)])
@@ -1162,9 +1286,9 @@ function reopen_depth!(t, tau; kwargs...)
     ckptpath = base * "_checkpoint_instructions.jld2"
     if get(r, :finished, false)
         # a finite gradnorm makes run_depth take the resume path from this circuit
-        save_locked(base * ".jld2", (N = t.N, tau = tau, arrU = r.arrU, gradnorm = r.gradnorm,
+        save_locked(base * ".jld2", merge((N = t.N, tau = tau), circuit_part(r), (gradnorm = r.gradnorm,
                     normgradhistory = r.normgradhistory, cost = get(r, :cost, NaN), err = get(r, :err, NaN),
-                    time = get(r, :time, 0.0), converged = false, finished = false))
+                    time = get(r, :time, 0.0), converged = false, finished = false)))
         ckpt, state = copy(plain), "reopened"
     elseif !isinf(r.gradnorm)
         ckpt, state = copy(isfile(ckptpath) ? load_locked(ckptpath) : plain), "resumed"

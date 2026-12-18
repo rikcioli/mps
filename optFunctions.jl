@@ -330,6 +330,40 @@ function transportL!(ξ, arrV::Vector{<:AbstractMatrix}, η, α, arrV_new::Vecto
 end
 
 
+"""
+Geodesic retraction (the alternative to the QR one of `retractL`): move V along the tangent vector Z with step t.
+Returns the new point and the derivative of the curve there, d/dt V(t), as the transported tangent vector.
+"""
+function retractL_geodesic(V::AbstractMatrix, Z::AbstractMatrix, t::Real)
+    F = svd(Z); U, σ, W = F.U, F.S, F.V
+    cs, sn = cos.(σ .* t), sin.(σ .* t)
+    VW = V * W
+    V_new = (VW * Diagonal(cs) + U * Diagonal(sn)) * W'
+    Z_new = (-VW * Diagonal(sn) + U * Diagonal(cs)) * Diagonal(σ) * W'
+    return V_new, Z_new
+end
+
+function retractL_geodesic(arrV::Vector{<:AbstractMatrix}, arrZ::Vector{<:AbstractMatrix}, t::Real)
+    arrV_new = similar(arrV)
+    arrZ_new = similar(arrZ)
+    for j in eachindex(arrV, arrZ)
+        arrV_new[j], arrZ_new[j] = retractL_geodesic(arrV[j], arrZ[j], t)
+    end
+    return arrV_new, arrZ_new
+end
+
+"""
+Transport of the tangent vector ξ to the tangent space at V_new along the geodesic of `retractL_geodesic`
+with direction η and step α (isometric).
+"""
+function transportL_geodesic!(ξ, V::AbstractMatrix, η, α, V_new)
+    F = svd(η); U, σ, W = F.U, F.S, F.V
+    cs, sn = cos.(σ .* α), sin.(σ .* α)
+    A = (-(V * W) * Diagonal(sn) + U * Diagonal(cs)) * U'
+    return A * ξ + (ξ - U * (U' * ξ))
+end
+
+
 # =========================================================
 # Helper: thin QR with deterministic sign, for wide isometries
 # (apply extractQ to the transpose, then transpose back)

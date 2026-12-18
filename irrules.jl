@@ -1,19 +1,21 @@
 ### FUNCTIONS FOR INFINITE MPS
 #
-# The state is ...A B A B... with a two-site unit cell:
-#   A, B    right isometries, arrays with legs (left bond, site, right bond)
-#   ΛA, ΛB  matrices of Schmidt values, ΛA on the bond A-B and ΛB on the bond B-A
-# A and B are contracted directly: the Λs are not part of the state, they are only the
+# The infinite counterpart of rrules.jl, for a unit cell of any even number L of sites.
+# The state is ...T1 T2 ... TL T1 T2 ... TL..., given by two vectors:
+#   Ts[i]   right isometry, array with legs (left bond, site, right bond)
+#   Λs[i]   matrix of Schmidt values on the bond on the right of site i (Λs[L] between the cells)
+# The tensors are contracted directly: the Λs are not part of the state, they are only the
 # weights of the left bond in the SVD (Hastings, arXiv:0903.3253, eqs. 14-19).
 #
-# Plain arrays and not ITensors, because A and B share both bonds and A*B would contract both.
+# Plain arrays and not ITensors, because in a cell of two sites the tensors share both bonds and
+# their product would contract both.
 
 isdefined(@__MODULE__, :gate_trunc) || include("rrules.jl")
 
 
-"Data of one layer needed by the pullback. The pair is L R, with Λ on the left bond of L."
+"Data of one gate needed by the pullback. The pair is L R, with Λ on the left bond of L."
 struct IGateTape
-    isAB::Bool                  # gate on the pair A B (true) or B A (false)
+    i::Int                      # gate on the sites i and i+1 (L and 1 if i = L)
     U::Matrix{ComplexF64}
     L::Array{ComplexF64,3}
     R::Array{ComplexF64,3}
@@ -44,7 +46,7 @@ With C = U*L*R and M = Λ*C ≈ W*S*Vdg, the new tensors are R = Vdg and L = C*V
 the state: the norm lost in the truncation stays in L.
 """
 function igate(U::AbstractMatrix, L::AbstractArray{<:Number,3}, R::AbstractArray{<:Number,3}, Λ::AbstractMatrix;
-                                                isAB=true, trunc=NamedTuple())
+                                                i=1, trunc=NamedTuple())
     χL, dL, χ = size(L); dR, χR = size(R)[2:3]
     LR = reshape(reshape(L, χL*dL, χ) * reshape(R, χ, dR*χR), χL, dL, dR, χR)
     C = apply_gate(U, LR)
@@ -62,7 +64,7 @@ function igate(U::AbstractMatrix, L::AbstractArray{<:Number,3}, R::AbstractArray
     newR = reshape(Vdg, p, dR, χR)
     S = Matrix(Diagonal(sf[1:p] / norm(view(sf, 1:p))))
 
-    return (newL, newR, S, err), IGateTape(isAB, U, L, R, Λ, LR, C, Uf, sf, Vfdg, p)
+    return (newL, newR, S, err), IGateTape(i, U, L, R, Λ, LR, C, Uf, sf, Vfdg, p)
 end
 
 
@@ -79,7 +81,6 @@ function igate_pullback(ΔnewL, ΔnewR, ΔS, tape::IGateTape; degeneracy_atol=de
     (; U, L, R, Λ, LR, C, Uf, sf, Vfdg, p) = tape
     χL, dL, χ = size(L); dR, χR = size(R)[2:3]
     m, n = size(C); r = length(sf)
-    @assert m == n   # left and right bond of the pair are the same bond of the infinite chain
 
     W, Wd     = view(Uf, :, 1:p), view(Uf, :, (p+1):r)
     S, σ      = view(sf, 1:p), view(sf, (p+1):r)
@@ -105,6 +106,13 @@ function igate_pullback(ΔnewL, ΔnewR, ΔS, tape::IGateTape; degeneracy_atol=de
         end
     end
 
+    # with a right bond larger than the left one (cells of more than 2 sites) M has also right singular vectors with
+    # σ = 0 that are not in the compact SVD: same block as above, with σ = 0, through the projector on them
+    if n > m
+        ΔVn = ΔV' - (ΔV' * Vfdg') * Vfdg
+        ΔM += W * (inv_safe.(S, degeneracy_atol) .* ΔVn)
+    end
+
     # M = Λ*C, with Λ acting on the left bond only
     ΔM = reshape(ΔM, χL, :)
     ΔΛ = ΔM * reshape(C, χL, :)'
@@ -123,89 +131,86 @@ function igate_pullback(ΔnewL, ΔnewR, ΔS, tape::IGateTape; degeneracy_atol=de
 end
 
 
+"First sites of the gates of a layer: 1, 3, ... (`odd`) or 2, 4, ..., L."
+layer_sites(L::Int, odd::Bool) = odd ? (1:2:L) : (2:2:L)
+
 "Layers of `apply_brickwork`. Fills `tapes` if given."
-function _apply_brickwork(Uarray, A, B, ΛA, ΛB, tapes; shift, trunc, post_factorize_callback, maxranks, cut_callback)
+function _apply_brickwork(Uarray, Ts, Λs, tapes; shift, trunc, post_factorize_callback, maxranks, cut_callback)
+    L = length(Ts)
     @assert shift==0 || shift==1
-    @assert length(Uarray)>0
+    @assert iseven(L) && length(Λs) == L
+    @assert length(Uarray) > 0 && length(Uarray) % (L ÷ 2) == 0
+    nlayers = length(Uarray) ÷ (L ÷ 2)
     isnothing(maxranks) || @assert length(maxranks) >= length(Uarray)
 
+    Ts, Λs = Vector{Array{ComplexF64,3}}(Ts), Vector{Matrix{ComplexF64}}(Λs)      # new vectors, the arrays are not changed
     errs = Float64[]
-    for t in eachindex(Uarray)
-        isAB = isodd(t+shift)
-        L, R, Λ = isAB ? (A, B, ΛB) : (B, A, ΛA)
-        (L, R, S, err), tape = igate(Uarray[t], L, R, Λ; isAB, trunc = gate_trunc(trunc, maxranks, t))
-
-        # the gate is across one bond only, the Λ on the other one does not change
-        isAB ? ((A, B, ΛA) = (L, R, S)) : ((B, A, ΛB) = (L, R, S))
-
+    n = 0
+    for t in 1:nlayers, i in layer_sites(L, isodd(t+shift))
+        j = mod1(i+1, L)
+        # the gate is across the bond i only, the Λ on its left does not change
+        n += 1
+        (Ts[i], Ts[j], Λs[i], err), tape = igate(Uarray[n], Ts[i], Ts[j], Λs[mod1(i-1, L)]; i, trunc = gate_trunc(trunc, maxranks, n))
         push!(errs, err)
         isnothing(tapes) || push!(tapes, tape)
-        isnothing(cut_callback) || cut_callback(t, tape.sf, tape.p)
+        isnothing(cut_callback) || cut_callback(n, tape.sf, tape.p)
     end
     post_factorize_callback(errs)
-    return A, B, ΛA, ΛB
+    return Ts, Λs
 end
 
 
 """
-    apply_brickwork(Uarray, A, B, ΛA, ΛB; shift=0, trunc=NamedTuple(), ...) -> A, B, ΛA, ΛB
+    apply_brickwork(Uarray, Ts, Λs; shift=0, trunc=NamedTuple(), ...) -> Ts, Λs
 
-Applies a brickwork circuit to the infinite MPS ...A B A B..., one gate per layer: `Uarray[t]`
-acts on all the pairs A B if `t+shift` is odd, on all the pairs B A if it is even. The gates
-have the same index convention as in the finite case.
+Applies a brickwork circuit to an infinite MPS with a cell of L sites, L/2 gates per layer: if `t+shift` is odd layer t
+acts on the sites (1,2), (3,4), ..., if it is even on (2,3), ..., (L,1). `Uarray` has the gates layer by layer, in this
+order. The gates have the same index convention as in the finite case.
 
-- `A`, `B` have legs (left bond, site, right bond) and must be right isometries, `ΛA` and `ΛB`
-  are the Schmidt values on the bonds A-B and B-A.
+- `Ts` have legs (left bond, site, right bond) and must be right isometries, `Λs[i]` are the Schmidt values on the
+  bond on the right of site i.
 - The state returned is not normalized if something is truncated: the dominant eigenvalue of
   the transfer matrix with a target already includes the norm lost, there is nothing to add.
-- `maxranks` (one per layer): layer t is cut at `maxranks[t]` instead of `trunc.maxrank`.
-- `cut_callback(t, sf, p)` is called after the SVD of layer t with its singular values and kept rank.
-- `post_factorize_callback(errs)` is called at the end with the truncation error of each layer.
+- `maxranks` (one per gate, in the order of `Uarray`): gate n is cut at `maxranks[n]` instead of `trunc.maxrank`.
+- `cut_callback(n, sf, p)` is called after the SVD of each gate, with its index n in `Uarray`, the singular values and the kept rank.
+- `post_factorize_callback(errs)` is called at the end with the truncation error of each gate.
 
 The gradient assumes that the cost does not depend on the basis chosen on the bonds, which is
 true for anything computed from the state (overlaps, expectation values, entropies).
 """
-function apply_brickwork(Uarray::Vector{<:AbstractMatrix}, A::AbstractArray{<:Number,3}, B::AbstractArray{<:Number,3},
-                                                ΛA::AbstractMatrix, ΛB::AbstractMatrix;
-                                                shift=0, 
-                                                trunc=NamedTuple(), 
-                                                post_factorize_callback=identity,
-                                                maxranks=nothing,
-                                                cut_callback=nothing)
-    return _apply_brickwork(Uarray, A, B, ΛA, ΛB, nothing; shift, trunc, post_factorize_callback, maxranks, cut_callback)
+function apply_brickwork(Uarray::Vector{<:AbstractMatrix}, Ts::Vector{<:AbstractArray{<:Number,3}}, Λs::Vector{<:AbstractMatrix};
+                                                shift=0, trunc=NamedTuple(), post_factorize_callback=identity,
+                                                maxranks=nothing, cut_callback=nothing)
+    return _apply_brickwork(Uarray, Ts, Λs, nothing; shift, trunc, post_factorize_callback, maxranks, cut_callback)
 end
 
-function ChainRulesCore.rrule(::typeof(apply_brickwork), Uarray::Vector{<:AbstractMatrix}, A::AbstractArray{<:Number,3}, B::AbstractArray{<:Number,3},
-                                                ΛA::AbstractMatrix, ΛB::AbstractMatrix;
-                                                shift=0, 
-                                                trunc=NamedTuple(), 
-                                                post_factorize_callback=identity,
-                                                maxranks=nothing,
-                                                cut_callback=nothing)
+function ChainRulesCore.rrule(::typeof(apply_brickwork), Uarray::Vector{<:AbstractMatrix}, Ts::Vector{<:AbstractArray{<:Number,3}},
+                                                Λs::Vector{<:AbstractMatrix};
+                                                shift=0, trunc=NamedTuple(), post_factorize_callback=identity,
+                                                maxranks=nothing, cut_callback=nothing)
     tapes = IGateTape[]
-    out = _apply_brickwork(Uarray, A, B, ΛA, ΛB, tapes; shift, trunc, post_factorize_callback, maxranks, cut_callback)
+    out = _apply_brickwork(Uarray, Ts, Λs, tapes; shift, trunc, post_factorize_callback, maxranks, cut_callback)
+    L = length(Ts)
 
     function apply_brickwork_pullback(Δout)
-        todense(Δ, x) = iszerotangent(Δ) ? zeros(ComplexF64, size(x)) : Array{ComplexF64}(Δ)
-        ΔA, ΔB, ΔΛA, ΔΛB = map(i -> todense(unthunk(Δout[i]), out[i]), 1:4)
+        isnull(Δ) = isnothing(Δ) || iszerotangent(Δ)
+        todense(Δ, x) = isnull(Δ) ? zeros(ComplexF64, size(x)) : Array{ComplexF64}(Δ)
+        cotangents(k) = (Δ = unthunk(Δout[k]); [todense(isnull(Δ) ? nothing : unthunk(Δ[i]), out[k][i]) for i in 1:L])
+        ΔTs, ΔΛs = cotangents(1), cotangents(2)
 
         ΔUarray = Vector{Matrix{ComplexF64}}(undef, length(tapes))
-        for t in length(tapes):-1:1
-            tape = tapes[t]
+        for n in length(tapes):-1:1
+            tape = tapes[n]
+            i = tape.i; j, l = mod1(i+1, L), mod1(i-1, L)
             # the Λ across the gate is created by the SVD, so before the gate its cotangent is zero.
             # The one on the left is used in the SVD and goes on unchanged, so its cotangent adds up
-            if tape.isAB
-                ΔUarray[t], ΔA, ΔB, ΔΛ = igate_pullback(ΔA, ΔB, ΔΛA, tape)
-                ΔΛB += ΔΛ
-                ΔΛA = zeros(ComplexF64, size(tape.L, 3), size(tape.L, 3))
-            else
-                ΔUarray[t], ΔB, ΔA, ΔΛ = igate_pullback(ΔB, ΔA, ΔΛB, tape)
-                ΔΛA += ΔΛ
-                ΔΛB = zeros(ComplexF64, size(tape.L, 3), size(tape.L, 3))
-            end
+            ΔUarray[n], ΔTs[i], ΔTs[j], ΔΛ = igate_pullback(ΔTs[i], ΔTs[j], ΔΛs[i], tape)
+            χ = size(tape.L, 3)
+            ΔΛs[i] = zeros(ComplexF64, χ, χ)
+            ΔΛs[l] += ΔΛ
         end
         like(Δ, Λ) = Λ isa Diagonal ? Diagonal(real.(diag(Δ))) : Δ
-        return (NoTangent(), ΔUarray, ΔA, ΔB, like(ΔΛA, ΛA), like(ΔΛB, ΛB))
+        return (NoTangent(), ΔUarray, ΔTs, like.(ΔΛs, Λs))
     end
     return out, apply_brickwork_pullback
 end
@@ -245,103 +250,151 @@ function _dominant(f, x0, tol)
     return vals[1], vecs[1]
 end
 
-"Dominant eigenvalue of the transfer matrix of one cell (two sites) of <T|A>, and its left and right eigenvectors."
-function tm_dominant(TA, TB, A, B; left = true, tol = 1e-13)
-    x0 = randn(Xoshiro(1), ComplexF64, size(TA, 1), size(A, 1))
-    λ, r = _dominant(y -> tm_right(TA, A, tm_right(TB, B, y)), x0, tol)
+"Transfer matrix of a cell of <T|A> applied to a matrix on its right, or on its left."
+cell_right(Ts, As, y) = (for i in length(Ts):-1:1; y = tm_right(Ts[i], As[i], y); end; y)
+cell_left(x, Ts, As)  = (for i in 1:length(Ts); x = tm_left(x, Ts[i], As[i]); end; x)
+
+"Dominant eigenvalue of the transfer matrix of one cell of <T|A>, and its left and right eigenvectors."
+function tm_dominant(Ts, As; left = true, tol = 1e-13)
+    x0 = randn(Xoshiro(1), ComplexF64, size(Ts[1], 1), size(As[1], 1))
+    λ, r = _dominant(y -> cell_right(Ts, As, y), x0, tol)
     left || return λ, nothing, r
-    _, l = _dominant(x -> tm_left(tm_left(x, TA, A), TB, B), x0, tol)
+    _, l = _dominant(x -> cell_left(x, Ts, As), x0, tol)
     return λ, l, r
 end
 
 """
-    logoverlap(TA, TB, A, B)
+    logoverlap(Ts, As)
 
--log of the overlap per site between the infinite MPS ...TA TB TA TB... and ...A B A B...,
-that is -log|λ|/2 with λ the dominant eigenvalue of the transfer matrix of a cell.
+-log of the overlap per site between two infinite MPS with the same cell of L sites, that is -log|λ|/L with λ the
+dominant eigenvalue of the transfer matrix of a cell.
 
-The target (TA, TB) is expected to be normalized. (A, B) is taken as it is: if it comes from a
+The target `Ts` is expected to be normalized. `As` is taken as it is: if it comes from a
 truncated `apply_brickwork` its norm is less than 1 and the cost includes the norm lost, as the
--sum(log.(Snorms)) of the finite case. Gradient with respect to A and B only.
+-sum(log.(Snorms)) of the finite case. Gradient with respect to `As` only.
 """
-logoverlap(TA, TB, A, B) = -log(abs(tm_dominant(TA, TB, A, B; left = false)[1])) / 2
+logoverlap(Ts::Vector, As::Vector) = -log(abs(tm_dominant(Ts, As; left = false)[1])) / length(Ts)
 
-function ChainRulesCore.rrule(::typeof(logoverlap), TA, TB, A, B)
-    λ, l, r = tm_dominant(TA, TB, A, B)
+function ChainRulesCore.rrule(::typeof(logoverlap), Ts::Vector, As::Vector)
+    λ, l, r = tm_dominant(Ts, As)
+    L = length(Ts)
     function logoverlap_pullback(Δ)
         Δ = unthunk(Δ)
-        iszerotangent(Δ) && return ntuple(_ -> NoTangent(), 5)
+        iszerotangent(Δ) && return ntuple(_ -> NoTangent(), 3)
         # dλ = l*dT*r / (l*r): the variations of l and r cancel
         c = λ * sum(l .* r)
-        ΔA = -Δ/2 * conj(tm_derivative(l, TA, tm_right(TB, B, r)) / c)
-        ΔB = -Δ/2 * conj(tm_derivative(tm_left(l, TA, A), TB, r) / c)
-        return NoTangent(), NoTangent(), NoTangent(), ΔA, ΔB
+        rights = Vector{Matrix{ComplexF64}}(undef, L)      # rights[i]: r carried to the right of site i
+        rights[L] = r
+        for i in L:-1:2; rights[i-1] = tm_right(Ts[i], As[i], rights[i]); end
+        ΔAs = Vector{Array{ComplexF64,3}}(undef, L)
+        x = l
+        for i in 1:L
+            ΔAs[i] = -Δ/L * conj(tm_derivative(x, Ts[i], rights[i]) / c)
+            i < L && (x = tm_left(x, Ts[i], As[i]))
+        end
+        return NoTangent(), NoTangent(), ΔAs
     end
-    return -log(abs(λ)) / 2, logoverlap_pullback
+    return -log(abs(λ)) / L, logoverlap_pullback
 end
 
 
 ### THE STATE
 
-"Infinite MPS with a two-site cell, right canonical (see the top of this file)."
+"Infinite MPS with a cell of L sites, right canonical (see the top of this file)."
 struct iMPS
-    A::Array{ComplexF64,3}
-    B::Array{ComplexF64,3}
-    ΛA::Matrix{Float64}
-    ΛB::Matrix{Float64}
+    Ts::Vector{Array{ComplexF64,3}}
+    Λs::Vector{Matrix{Float64}}
 end
 
-"The product state ...0000..."
-function zero_imps()
-    z = reshape(ComplexF64[1, 0], 1, 2, 1)
-    return iMPS(z, copy(z), ones(1, 1), ones(1, 1))
-end
+Base.length(ψ::iMPS) = length(ψ.Ts)                # sites of the cell
+maxbond(ψ::iMPS) = maximum(T -> size(T, 1), ψ.Ts)
 
-apply_brickwork(Uarray::Vector{<:AbstractMatrix}, ψ::iMPS; kwargs...) =
-    iMPS(apply_brickwork(Uarray, ψ.A, ψ.B, ψ.ΛA, ψ.ΛB; kwargs...)...)
+apply_brickwork(Uarray::Vector{<:AbstractMatrix}, ψ::iMPS; kwargs...) = iMPS(apply_brickwork(Uarray, ψ.Ts, ψ.Λs; kwargs...)...)
 
-logoverlap(ψ::iMPS, ϕ::iMPS) = logoverlap(ψ.A, ψ.B, ϕ.A, ϕ.B)
+logoverlap(ψ::iMPS, ϕ::iMPS) = logoverlap(ψ.Ts, ϕ.Ts)
 
 "-log of the norm per site, 0 for a normalized state."
 lognorm(ϕ::iMPS) = logoverlap(ϕ, ϕ) / 2
 
 "The ratio |λ₂/λ₁| of the two largest eigenvalues of the transfer matrix of a cell (0 for a product state)."
-function tm_gap_ratio(A, B)
-    D = size(A, 1)
+function tm_gap_ratio(Ts)
+    D = size(Ts[1], 1)
     D == 1 && return 0.0
     x0 = randn(Xoshiro(1), ComplexF64, D, D)
-    vals, = eigsolve(y -> tm_right(A, A, tm_right(B, B, y)), x0, 2, :LM; tol = 1e-12, krylovdim = 40, ishermitian = false, verbosity = 0)
+    vals, = eigsolve(y -> cell_right(Ts, Ts, y), x0, 2, :LM; tol = 1e-12, krylovdim = 40, ishermitian = false, verbosity = 0)
     return length(vals) > 1 ? abs(vals[2] / vals[1]) : 0.0
 end
 
 "Correlation length in sites."
-correlation_length(ψ::iMPS) = -2 / log(tm_gap_ratio(ψ.A, ψ.B))
+correlation_length(ψ::iMPS) = -length(ψ) / log(tm_gap_ratio(ψ.Ts))
 
 """
-    iMPS(A, B)
+    iMPS(T1, T2, ...)      # or iMPS([T1, T2, ...])
 
-Normalize ...A B A B..., with any tensors `A`, `B` (left bond, site, right bond), and bring it to
+Normalize the infinite MPS with cell T1 T2 ..., any tensors with legs (left bond, site, right bond), and bring it to
 right canonical form. Values of the fixed points below `rtol` are dropped.
 """
-function iMPS(A::AbstractArray{<:Number,3}, B::AbstractArray{<:Number,3}; rtol = 1e-14)
-    tm_gap_ratio(A, B) > 1 - 1e-8 &&
+iMPS(Ts::AbstractArray{<:Number,3}...; rtol = 1e-14) = iMPS(collect(Ts); rtol)
+
+function iMPS(Ts::Vector{<:AbstractArray{<:Number,3}}; rtol = 1e-14)
+    iseven(length(Ts)) || error("the cell must have an even number of sites, to close the brickwork")
+    tm_gap_ratio(Ts) > 1 - 1e-8 &&
         error("the transfer matrix has more than one dominant eigenvalue (cat state, or larger unit cell): " *
               "the overlap per site is not well defined, use one of the symmetry-broken states")
     hermitian(M) = (M = M / tr(M); Hermitian((M + M') / 2))
-    λ, l, y = tm_dominant(A, B, A, B)
+    λ, l, y = tm_dominant(Ts, Ts)
+    L = length(Ts)
+    times(X, T) = reshape(X * reshape(T, size(T, 1), :), :, size(T, 2), size(T, 3))
+    by(T, X) = reshape(reshape(T, :, size(T, 3)) * X, size(T, 1), size(T, 2), :)
 
-    # right environment r = X*X' on the bond B-A, then the left one in the gauge where r = 1
+    # right environment r = X*X' on the bond between the cells, then the left one in the gauge where r = 1
     d, Q = eigen(hermitian(conj(y)))
     keep = d .> rtol * maximum(d)
     X = Q[:, keep] * Diagonal(sqrt.(d[keep]))
     Xinv = Diagonal(1 ./ sqrt.(d[keep])) * Q[:, keep]'
     p, W = eigen(hermitian(X' * hermitian(l) * X); sortby = -)
-    ΛB = Diagonal(sqrt.(max.(p, 0)))
+    ΛL = Matrix(Diagonal(sqrt.(max.(p, 0))))
 
-    D, d, χ = size(A)
-    A1 = reshape((W' * Xinv) * reshape(A, D, d*χ), :, d, χ) / sqrt(abs(λ))
-    B1 = reshape(reshape(B, χ*d, D) * (X * W), χ, d, :)
-    # an SVD of the pair fixes the bond A-B, as a layer of identities
-    (A2, B2, ΛA, _), _ = igate(Matrix{ComplexF64}(I, d^2, d^2), A1, B1, ΛB; trunc = (atol = sqrt(rtol) * 1e-3,))
-    return iMPS(A2, B2, ΛA, Matrix(ΛB))
+    Ts = Vector{Array{ComplexF64,3}}(Ts)
+    Ts[1] = times(W' * Xinv, Ts[1]) / sqrt(abs(λ))
+    Ts[L] = by(Ts[L], X * W)
+
+    # from the right: right isometries inside the cell (T1 is one already, as the environment of the cell is 1)
+    for i in L:-1:2
+        F = lq(reshape(Ts[i], size(Ts[i], 1), :))
+        Ts[i] = reshape(Matrix(F.Q), :, size(Ts[i], 2), size(Ts[i], 3))
+        Ts[i-1] = by(Ts[i-1], Matrix(F.L))
+    end
+    # from the left: the basis of the Schmidt vectors on the bonds inside the cell
+    Λs = Vector{Matrix{Float64}}(undef, L)
+    Λs[L] = ΛL
+    for i in 1:L-1
+        M = times(Λs[mod1(i-1, L)], Ts[i])
+        F = svd(reshape(M, :, size(M, 3)))
+        keep = F.S .> sqrt(rtol) * 1e-3 * F.S[1]
+        Ts[i], Ts[i+1] = by(Ts[i], F.V[:, keep]), times(F.V[:, keep]', Ts[i+1])
+        Λs[i] = Matrix(Diagonal(F.S[keep] / norm(F.S[keep])))
+    end
+    return iMPS(Ts, Λs)
 end
+
+
+### PRODUCT STATES
+
+"""
+    product_imps(states)       # e.g. [[1, 0], [0, 1]]: ...|0>|1>|0>|1>...
+    product_imps(cell)         # e.g. "01", the same state
+
+The infinite product state with the local state `states[i]` on site i of the cell (normalized here).
+"""
+function product_imps(states::AbstractVector{<:AbstractVector{<:Number}})
+    Ts = [reshape(Vector{ComplexF64}(v / norm(v)), 1, length(v), 1) for v in states]
+    return iMPS(Ts, [ones(1, 1) for _ in states])
+end
+product_imps(cell::String) = product_imps(cell_states(cell))
+
+"The local states of a cell given as a string of 0s and 1s, e.g. \"01\" -> [[1, 0], [0, 1]]."
+cell_states(cell::String) = [c == '0' ? ComplexF64[1, 0] : c == '1' ? ComplexF64[0, 1] : error("cell \"$cell\": only 0 and 1") for c in cell]
+
+"The product state ...000... with a cell of `L` sites."
+zero_imps(L::Int = 2) = product_imps(fill(ComplexF64[1, 0], L))
