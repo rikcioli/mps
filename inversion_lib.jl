@@ -346,6 +346,23 @@ end
 ### THE GATES
 
 """
+The depth-1 warm start: the layer preparing the best product-state approximation
+of `psi`, with a little noise (0.01) to help escape the saddle point there.
+"""
+function warm_start_layer(psi::MPS)
+    N = length(psi)
+    orthogonalize!(psi, 1)
+    psi_cut = move_center(psi, N; trunc=(maxrank=1,), normalize=true)
+    # Extract the U_start from the truncated mps
+    U_start = to_layer(psi_cut)
+
+    # We add some random noise to help escaping the saddle point
+    Vs = skew([randn(ComplexF64, 4, 4) for _ in eachindex(U_start)])
+    newU = [retract(Matrix{ComplexF64}(I, (4,4)), V, 0.01)[1] for V in Vs]
+    return newU .* U_start
+end
+
+"""
     GateInfo
 
 The kind of 2-qubit gates a circuit is made of: how they are parametrised, optimised and started. The circuit is
@@ -353,7 +370,8 @@ a vector `x` with one entry per gate (its parameters: a matrix, angles, ...), in
 
 - `name`         stored in the instructions (field `gates`): a folder is only run with the gates it was started with
 - `key`          the field of the saved files holding `x` (they also hold the matrices as `arrU`)
-- `toMatrices`   x -> the gate matrices, for `apply_brickwork` (differentiable)
+- `toMatrices`   x -> the gate matrices, for `apply_brickwork` (differentiable). It must be a named function: an
+                 anonymous one, sent to a worker process, is rebuilt there in a form Zygote corrupts (BoundsError)
 - `project`      (x, gradient from Zygote) -> its projection on the tangent space at x, the gradient L-BFGS uses
 - `retract`, `inner`, `transport!`, `isometrictransport`   the geometry of the parameters, for OptimKit
 - `rewrap`       x -> the same circuit with better conditioned parameters, `identity` if there is nothing to do.
@@ -421,7 +439,7 @@ const UnitaryGates = GateInfo(
     identity_gate = Matrix{ComplexF64}(I, 4, 4),
     random_gate = rng -> Matrix{ComplexF64}(random_unitary(rng, 4)),
     parallel_noise = 0.0,                                 # exact identities: see prepare_parallel
-    warm_start = (args...) -> warm_start_layer(args...))
+    warm_start = warm_start_layer)
 
 "The gates by name (`gates` in the instructions, in the tasks of the parallel runs)."
 const GATES = Dict{Symbol,GateInfo}()
@@ -703,23 +721,6 @@ end
 
 invert_maxrank(ψ, tau::Int, pathname::String; kwargs...) = invert_maxrank(UnitaryGates, ψ, tau, pathname; kwargs...)
 
-
-"""
-The depth-1 warm start: the layer preparing the best product-state approximation
-of `psi`, with a little noise (0.01) to help escape the saddle point there.
-"""
-function warm_start_layer(psi::MPS)
-    N = length(psi)
-    orthogonalize!(psi, 1)
-    psi_cut = move_center(psi, N; trunc=(maxrank=1,), normalize=true)
-    # Extract the U_start from the truncated mps
-    U_start = to_layer(psi_cut)
-
-    # We add some random noise to help escaping the saddle point
-    Vs = skew([randn(ComplexF64, 4, 4) for _ in eachindex(U_start)])
-    newU = [retract(Matrix{ComplexF64}(I, (4,4)), V, 0.01)[1] for V in Vs]
-    return newU .* U_start
-end
 
 """
     prepare_start(G::GateInfo, psi::MPS, pathname; kwargs...)
